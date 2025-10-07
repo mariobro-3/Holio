@@ -1,0 +1,111 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual Environment
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# PyInstaller
+*.manifest
+*.spec
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# PyInstaller build artifacts
+.pyibuild/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Logs
+*.log
+holio.log
+
+# Test files
+test_*.py
+*_test.py
+
+# Project specific
+# Keep the main spec file but ignore generated ones
+# Holio.spec is kept in repo for reference
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+*.cache
+
+# Distribution
+*.exe
+*.dmg
+*.pkg
+*.deb
+*.rpm
+
+# User data
+defaults.json
+settings.json
+*.json.bak
+
+# Windows
+Thumbs.log
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Coverage reports
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+*.cover
+
+# Pytest
+.pytest_cache/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# PyCharm
+.idea/
+
+# VS Code
+.vscode/
+
+# mypy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Pyre
+.pyre/
+
+# pytype
+.pytype/
+
+# Profiling
+*.prof
+
+# Documentation builds
+docs/_build/
+site/
+

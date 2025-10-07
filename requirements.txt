@@ -1,0 +1,11 @@
+# Core dependencies
+PyQt6>=6.5.0
+Pillow>=10.0.0
+numpy>=1.24.0
+scipy>=1.10.0
+svgwrite>=1.4.0
+ezdxf>=1.1.0
+
+# Optional for advanced features
+scikit-image>=0.21.0  # For advanced image processing
+opencv-python>=4.8.0  # Alternative image processing
