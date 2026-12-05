@@ -35,10 +35,6 @@ dist/
 *.log
 holio.log
 
-# Test files
-test_*.py
-*_test.py
-
 # Project specific
 # Keep the main spec file but ignore generated ones
 # Holio.spec is kept in repo for reference
