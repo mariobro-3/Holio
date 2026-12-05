@@ -17,21 +17,32 @@ Holio transforms grayscale image intensity into hole sizes and positions, offeri
 - Noise reduction (median and bilateral filtering)
 - Gaussian blur
 
-### Pattern Generation
-- **Square Grid**: Regular orthogonal pattern
+### Pattern Generation & Solver Engine
+- **Square Grid**: Regular orthogonal pattern with symmetric panel centering
 - **Hexagonal Grid**: Efficient honeycomb arrangement
-- **Polar Grid**: Circular radial pattern with customizable center
-- **Voronoi Grid**: Organic cellular structure
-- **Moire Grid**: Interference patterns with adjustable frequencies
+- **Polar Grid**: Circular radial pattern with exact chord spacing and customizable center
+- **Voronoi Grid**: Bounded mirrored-wall cellular tessellation with density-weighted Lloyd CVT relaxation and edge-inradius clearance
+- **Moire Grid**: Analytical interference patterns with adjustable frequencies and isotropic scaling
+- **Adaptive Stipple**: Importance-sampled blue-noise distribution with Lloyd/force relaxation
 
-Additional pattern controls:
-- Grid rotation at any angle
+Additional pattern & solver controls:
+- Solver modes: **Area-Preserving** (\(A \propto d^2\)), **Standard**, **Relaxed (Lloyd/Force)**, and **Error-Diffused** (serpentine Floyd-Steinberg & hexagonal halftone diffusion)
+- Anti-aliased **Area Average**, **Bilinear**, and **Point** image sampling
+- Global **KD-tree minimum-gap constraint solver** (`Shrink`, `Relax`, or `Prune`) guaranteeing zero hole overlaps
+- Optional **discrete CNC tooling / punch die sizes**
+- Real-time manufacturing metrics (hole count, open area %, minimum achieved gap, cut perimeter length, solve time)
+- Grid rotation at any angle around the panel center
 - Power-law and other intensity mapping functions
-- Configurable minimum and maximum hole diameter
-- Minimum gap enforcement between holes
-- Border distance control
-- Optional partial hole inclusion at edges
-- Custom hole shapes (circle, polygon, custom paths)
+- Configurable minimum and maximum hole diameter, dark/light percentile clipping, and grayscale threshold
+- Border distance control and optional partial edge holes
+- Custom SVG hole shapes (circle, polygon, safely sanitized SVG paths)
+
+### Security & Hardening
+- Decompression-bomb pixel and file-size bounds on image loading plus format allowlisting
+- XXE/DTD/script-safe SVG custom shape parsing via `defusedxml` and strict path `d` sanitization
+- Strict RFC 8259 JSON project validation (rejects `NaN`/`Infinity`, excessive depth, unknown/out-of-range values, and UNC/network paths)
+- Atomic file writes (`os.replace`) for projects and exports, plus owner-only user data directories and CRLF-sanitized logging
+- Memory and candidate caps across the pattern solver and PNG rasterizer
 
 ### Export Formats
 - **SVG**: Vector graphics with precise dimensions
@@ -158,17 +169,20 @@ Control how image brightness maps to hole size:
 ## Project Structure
 
 ```
-newHolioExe/
+Holio/
 ├── main.py                 # Application entry point
-├── build_exe.py           # PyInstaller build script
-├── requirements.txt       # Python dependencies
-├── icon.ico              # Application icon
-├── core/                 # Core processing modules
-│   ├── image_processor.py    # Image enhancement and filters
-│   ├── hole_generator.py     # Pattern generation algorithms
-│   └── exporters.py          # SVG/PNG/DXF export
-└── ui/                   # User interface
-    └── main_window.py        # Main application window
+├── build_exe.py            # Cross-platform PyInstaller build script
+├── requirements.txt        # Python dependencies
+├── icon.ico                # Application icon
+├── core/                   # Core processing modules (UI-independent)
+│   ├── security.py         # Validation, safe I/O, SVG/JSON hardening, resource limits
+│   ├── image_processor.py  # Image enhancement and filters
+│   ├── pattern_solver.py   # Vectorized pattern solver engine & KD-tree constraint solver
+│   ├── hole_generator.py   # Backwards-compatible pattern generation facade
+│   └── exporters.py        # SVG/PNG/DXF export
+├── ui/                     # User interface
+│   └── main_window.py      # Main application window
+└── tests/                  # Automated unit, security, solver, exporter, and headless UI tests
 ```
 
 ## Project Settings
@@ -221,11 +235,10 @@ When analytics are enabled in Settings, anonymous usage events are logged locall
 - **PyQt6**: Cross-platform GUI framework
 - **Pillow**: Image processing library
 - **NumPy**: Numerical computing
-- **SciPy**: Scientific computing (Voronoi, ndimage filters)
+- **SciPy**: Scientific computing (Voronoi, cKDTree, ndimage filters)
 - **svgwrite**: SVG generation
 - **ezdxf**: DXF file creation
-- **scikit-image**: Advanced image processing
-- **opencv-python**: Computer vision algorithms
+- **defusedxml**: Hardened XML/SVG parsing
 
 ### Architecture
 
