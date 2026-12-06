@@ -529,9 +529,10 @@ _INT_FIELDS: dict[str, tuple[int, int]] = {
     "unsharp_threshold": (0, 255),
     "threshold_grayscale": (0, 255),
     "num_sides": (3, DEFAULT_LIMITS.max_polygon_sides),
-    "num_rings": (1, 1000),
-    "angular_steps": (3, 1000),
-    "voronoi_seeds": (1, DEFAULT_LIMITS.max_voronoi_seeds),
+    # 0 = automatic (derived from the hole pitch)
+    "num_rings": (0, 1000),
+    "angular_steps": (0, 1000),
+    "voronoi_seeds": (0, DEFAULT_LIMITS.max_voronoi_seeds),
     "moire_frequency1": (1, 1000),
     "moire_frequency2": (1, 1000),
     "lloyd_iterations": (0, 25),

@@ -121,6 +121,29 @@ class TestPngExporter:
             patch = arr[max(0, cy - 5) : cy + 5, max(0, cx - 5) : cx + 5]
             assert patch.min() < 30
 
+    def test_png_coverage_matches_hole_geometry(self, exporter):
+        # Pillow used to paint every hole about one pixel too wide (+30-70% for small holes),
+        # so the preview looked darker than what actually gets cut.
+        rng = np.random.default_rng(0)
+        circles = [
+            {"x": 0.5 + i * 0.5, "y": 0.5 + j * 0.5, "radius": float(rng.uniform(0.02, 0.2)), "shape_type": "Circle"}
+            for i in range(38)
+            for j in range(18)
+        ]
+        hexes = [
+            {"x": 1.0 + i * 1.0, "y": 9.5, "radius": 0.3, "shape_type": "Polygon", "num_sides": 6, "rotation_angle": 10.0}
+            for i in range(18)
+        ]
+        hex_area = 0.5 * 6 * 0.3 ** 2 * np.sin(2 * np.pi / 6)
+        for holes, expected_area, tol in (
+            (circles, sum(np.pi * h["radius"] ** 2 for h in circles), 0.005),
+            (hexes, len(hexes) * hex_area, 0.05),
+        ):
+            img = exporter.create_png_export(holes, 20.0, 10.0, 800, 400, supersample_factor=2)
+            coverage = 1.0 - np.asarray(img.convert("L"), dtype=float) / 255.0
+            expected = expected_area / 200.0
+            assert abs(coverage.mean() - expected) < tol * expected
+
     def test_png_enforces_memory_safety_limit(self, exporter, mixed_holes):
         strict = ResourceLimits(max_export_canvas_pixels=100_000)
         # 300x300 = 90k fits if supersample auto-reduces from 3 -> 1

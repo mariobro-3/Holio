@@ -119,6 +119,159 @@ class TestSolverAllGridsAndConstraints:
         assert abs(top_margin - bottom_margin) < 1e-6
 
 
+class TestGrayscaleThreshold:
+    """The ramp image runs from black (x=0) to white (x=12)."""
+
+    @pytest.mark.parametrize("grid_type", ["Square", "Hexagonal", "Polar", "Moiré"])
+    def test_threshold_clears_light_side_and_keeps_darkest_holes(self, solver, ramp_image, grid_type):
+        # Regression test: the threshold used to delete the darkest (largest) holes first.
+        base = dict(physical_width=12.0, physical_height=12.0, grid_type=grid_type)
+        off = solver.solve(ramp_image, SolverConfig(**base))
+        on = solver.solve(ramp_image, SolverConfig(**base, threshold_grayscale=128))
+
+        off_x = np.array([h["x"] for h in off.holes])
+        on_x = np.array([h["x"] for h in on.holes])
+        assert np.any(off_x > 9.0)
+        assert on_x.size > 0 and float(on_x.max()) < 6.3
+        assert np.count_nonzero(on_x < 3.0) == np.count_nonzero(off_x < 3.0)
+
+    def test_threshold_clears_dark_side_when_larger_holes_for_lighter_areas(self, solver, ramp_image):
+        base = dict(physical_width=12.0, physical_height=12.0, invert_mapping=True)
+        off = solver.solve(ramp_image, SolverConfig(**base))
+        on = solver.solve(ramp_image, SolverConfig(**base, threshold_grayscale=128))
+
+        off_x = np.array([h["x"] for h in off.holes])
+        on_x = np.array([h["x"] for h in on.holes])
+        assert np.any(off_x < 3.0)
+        assert on_x.size > 0 and float(on_x.min()) > 5.7
+        assert np.count_nonzero(on_x > 9.0) == np.count_nonzero(off_x > 9.0)
+
+    def test_threshold_edge_is_clean_on_noisy_image(self, solver):
+        # Per-pixel noise used to scatter stray holes far past the cutoff.
+        rng = np.random.default_rng(0)
+        ramp = np.tile(np.linspace(0, 255, 256), (256, 1))
+        noisy = np.clip(ramp + rng.normal(0.0, 40.0, ramp.shape), 0, 255).astype(np.uint8)
+        res = solver.solve(
+            Image.fromarray(noisy, mode="L"),
+            SolverConfig(physical_width=12.0, physical_height=12.0, threshold_grayscale=128),
+        )
+        xs = np.array([h["x"] for h in res.holes])
+        assert xs.size > 0 and float(xs.max()) < 7.0
+
+    def test_error_diffused_and_stipple_respect_threshold(self, solver, ramp_image):
+        for overrides in (
+            dict(solver_mode="Error-Diffused"),
+            dict(grid_type="Adaptive Stipple", voronoi_seeds=400),
+            dict(grid_type="Voronoi", voronoi_seeds=200),
+        ):
+            cfg = SolverConfig(
+                physical_width=12.0, physical_height=12.0, threshold_grayscale=128, **overrides
+            )
+            xs = np.array([h["x"] for h in solver.solve(ramp_image, cfg).holes])
+            assert xs.size > 0 and float(xs.max()) < 6.6, overrides
+
+
+def _rank_corr(a: np.ndarray, b: np.ndarray) -> float:
+    ra = np.argsort(np.argsort(a)).astype(float)
+    rb = np.argsort(np.argsort(b)).astype(float)
+    return float(np.corrcoef(ra, rb)[0, 1])
+
+
+def _open_area_by_column(holes: list[dict], width: float, bins: int) -> np.ndarray:
+    dens = np.zeros(bins)
+    for h in holes:
+        if h.get("shape_type") == "VoronoiCell":
+            v = np.asarray(h["vertices"], dtype=float)
+            area = 0.5 * abs(np.dot(v[:, 0], np.roll(v[:, 1], -1)) - np.dot(np.roll(v[:, 0], -1), v[:, 1]))
+        else:
+            area = np.pi * h["radius"] ** 2
+        dens[min(bins - 1, int(h["x"] / width * bins))] += area
+    return dens
+
+
+class TestModeConsistency:
+    """Every picture mode must reproduce the image with defaults (regressions found by a mode audit)."""
+
+    @pytest.mark.parametrize(
+        "grid_type", ["Square", "Hexagonal", "Polar", "Voronoi", "Moiré", "Adaptive Stipple"]
+    )
+    def test_every_grid_reproduces_a_ramp_with_default_density(self, solver, ramp_image, grid_type):
+        # Polar used to place ~1/20th of the holes and Voronoi ignored the image entirely.
+        res = solver.solve(
+            ramp_image, SolverConfig(physical_width=16.0, physical_height=10.0, grid_type=grid_type)
+        )
+        square = solver.solve(ramp_image, SolverConfig(physical_width=16.0, physical_height=10.0))
+        assert res.metrics.hole_count > 0.5 * square.metrics.hole_count
+        cols = _open_area_by_column(res.holes, 16.0, 8)[1:-1]
+        # Moiré deliberately overlays broad interference bands on the image.
+        assert _rank_corr(np.arange(cols.size), cols) < (-0.7 if grid_type == "Moiré" else -0.9)
+
+    def test_standard_mode_sizes_by_diameter_not_area(self, solver, ramp_image):
+        # Standard used to be pixel-identical to Area-Preserving.
+        base = dict(physical_width=12.0, physical_height=12.0)
+        std = solver.solve(ramp_image, SolverConfig(**base, solver_mode="Standard"))
+        area = solver.solve(ramp_image, SolverConfig(**base, solver_mode="Area-Preserving"))
+        assert std.metrics.open_area_percent < area.metrics.open_area_percent - 1.0
+
+    @pytest.mark.parametrize("grid_type", ["Polar", "Voronoi", "Moiré", "Adaptive Stipple"])
+    def test_error_diffusion_fallback_is_reported(self, solver, ramp_image, grid_type):
+        cfg = SolverConfig(
+            physical_width=10.0, physical_height=10.0, grid_type=grid_type, solver_mode="Error-Diffused"
+        )
+        assert any("Error diffusion" in w for w in solver.solve(ramp_image, cfg).warnings)
+
+    def test_error_diffusion_on_lattices_has_no_fallback_warning(self, solver, ramp_image):
+        cfg = SolverConfig(physical_width=10.0, physical_height=10.0, solver_mode="Error-Diffused")
+        assert solver.solve(ramp_image, cfg).warnings == []
+
+    def test_voronoi_keeps_tone_when_cells_cap_the_hole_size(self, solver, ramp_image):
+        # 150 seeds on 24" make cells far larger than max_d; tone used to flatten completely.
+        cfg = SolverConfig(physical_width=24.0, physical_height=24.0, grid_type="Voronoi", voronoi_seeds=150)
+        cols = _open_area_by_column(solver.solve(ramp_image, cfg).holes, 24.0, 6)
+        assert cols[0] > 2.0 * cols[-1]
+
+    def test_partial_wall_mirroring_matches_full_mirroring(self):
+        rng = np.random.default_rng(5)
+        # A dense cluster leaves big empty cells near the walls, exercising the fallback path too.
+        pts = np.vstack([rng.uniform(0.0, 10.0, (300, 2)), rng.uniform(0.0, 2.0, (200, 2))])
+        fast = PatternSolver._compute_bounded_voronoi_cells(pts, 0.0, 10.0, 0.0, 10.0)
+        full = PatternSolver._mirrored_voronoi_cells(pts, 0.0, 10.0, 0.0, 10.0, margin=np.inf)
+        a_fast, x_fast, y_fast = PatternSolver._cells_area_and_centroid(fast)
+        a_full, x_full, y_full = PatternSolver._cells_area_and_centroid(full)
+        np.testing.assert_allclose(a_fast, a_full, atol=1e-9)
+        np.testing.assert_allclose(x_fast, x_full, atol=1e-9)
+        np.testing.assert_allclose(y_fast, y_full, atol=1e-9)
+        assert abs(a_fast.sum() - 100.0) < 1e-6
+
+    def test_custom_shape_open_area_uses_the_real_shape(self, solver, ramp_image):
+        # Custom holes used to be counted as full circles (a star reported ~2.6x its real area).
+        star = parse_safe_svg_shape(
+            b'<svg xmlns="http://www.w3.org/2000/svg"><polygon points="0,-10 3,-3 10,0 3,3 0,10 -3,3 -10,0 -3,-3"/></svg>'
+        )
+        cfg = SolverConfig(physical_width=12.0, physical_height=12.0, shape_type="Custom", selected_custom_shape=star)
+        res = solver.solve(ramp_image, cfg)
+        unit = np.asarray(star["points"], dtype=float)
+        unit_area = 0.5 * abs(np.dot(unit[:, 0], np.roll(unit[:, 1], -1)) - np.dot(np.roll(unit[:, 0], -1), unit[:, 1]))
+        expected = sum(unit_area * h["radius"] ** 2 for h in res.holes) / 144.0 * 100.0
+        assert res.metrics.open_area_percent == pytest.approx(expected, rel=1e-6)
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            dict(grid_type="Adaptive Stipple"),
+            dict(horizontal_spacing=0.35, vertical_spacing=0.35),
+        ],
+    )
+    def test_discrete_dies_survive_min_gap_shrinking(self, solver, ramp_image, overrides):
+        # Shrinking holes to keep the minimum gap used to produce sizes no punch can make.
+        dies = [0.125, 0.25, 0.5]
+        cfg = SolverConfig(physical_width=12.0, physical_height=12.0, discrete_diameters=dies, **overrides)
+        res = solver.solve(ramp_image, cfg)
+        assert res.holes
+        assert all(any(abs(2.0 * h["radius"] - t) < 1e-9 for t in dies) for h in res.holes)
+        assert res.metrics.overlap_count == 0
+
+
 class TestVoronoiAndPolarUpgrades:
     @pytest.mark.parametrize("seeds", [1, 2, 3, 25, 100])
     def test_voronoi_bounded_handles_small_and_normal_seeds_no_dropped_borders(self, solver, seeds):

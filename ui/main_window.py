@@ -2558,6 +2558,9 @@ class HolioMainWindow(QMainWindow):
         """Cleanly cancel and join all background worker threads before exiting."""
         self._process_timer.stop()
         self._generate_timer.stop()
+        # Mark in-flight results stale so a late finish cannot start a new solve after close.
+        self._proc_request_id += 1
+        self._gen_request_id += 1
         if self._gen_cancel_event is not None:
             self._gen_cancel_event.set()
         for thread, _worker in list(self._active_workers):

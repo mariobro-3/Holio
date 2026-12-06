@@ -23,7 +23,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 from scipy import ndimage
-from scipy.spatial import Voronoi, cKDTree
+from scipy.spatial import QhullError, Voronoi, cKDTree
 
 from core.security import (
     DEFAULT_LIMITS,
@@ -41,9 +41,14 @@ from core.security import (
     clamp_finite_float,
     clamp_int,
     require_finite_float,
+    sample_svg_path_to_polygon,
     validate_custom_shape,
     validate_discrete_diameters,
 )
+
+# Automatic Adaptive Stipple dot count as a fraction of "one dot per hole-pitch cell": dots
+# cluster in dark areas, so filling every cell would overpack them past the minimum gap.
+_STIPPLE_AUTO_FILL = 0.75
 
 
 @dataclass
@@ -75,14 +80,14 @@ class SolverConfig:
     selected_custom_shape: dict[str, Any] | None = None
     grid_rotation_degrees: float = 0.0
 
-    # Polar parameters
-    num_rings: int = 20
-    angular_steps: int = 36
+    # Polar parameters (0 = automatic: rings and holes spaced by the hole pitch)
+    num_rings: int = 0
+    angular_steps: int = 0
     polar_center_x: float = 0.5
     polar_center_y: float = 0.5
 
-    # Voronoi / Stipple parameters
-    voronoi_seeds: int = 2500
+    # Voronoi / Stipple parameters (0 seeds = automatic, derived from panel area and hole pitch)
+    voronoi_seeds: int = 0
     voronoi_min_scale: float = 0.3
     voronoi_max_scale: float = 0.8
 
@@ -162,6 +167,18 @@ class SolverConfig:
             if cs > 0:
                 cellsize = cs
 
+        angular_steps = clamp_int(self.angular_steps, 0, 0, 1000)
+        if 0 < angular_steps < 3:
+            angular_steps = 3
+
+        # Standard sizes holes by diameter; Area-Preserving and Error-Diffused always work in
+        # open-area space; only Relaxed honours the user's area-proportional preference.
+        area_proportional = {
+            "Standard": False,
+            "Area-Preserving": True,
+            "Error-Diffused": True,
+        }.get(solver_mode, bool(self.area_proportional))
+
         return SolverConfig(
             physical_width=pw,
             physical_height=ph,
@@ -185,11 +202,11 @@ class SolverConfig:
             rotation_angle=clamp_finite_float(self.rotation_angle, 0.0, -360.0, 360.0),
             selected_custom_shape=custom_shape,
             grid_rotation_degrees=clamp_finite_float(self.grid_rotation_degrees, 0.0, -360.0, 360.0),
-            num_rings=clamp_int(self.num_rings, 20, 1, 1000),
-            angular_steps=clamp_int(self.angular_steps, 36, 3, 1000),
+            num_rings=clamp_int(self.num_rings, 0, 0, 1000),
+            angular_steps=angular_steps,
             polar_center_x=clamp_finite_float(self.polar_center_x, 0.5, 0.0, 1.0),
             polar_center_y=clamp_finite_float(self.polar_center_y, 0.5, 0.0, 1.0),
-            voronoi_seeds=clamp_int(self.voronoi_seeds, 2500, 1, limits.max_voronoi_seeds),
+            voronoi_seeds=clamp_int(self.voronoi_seeds, 0, 0, limits.max_voronoi_seeds),
             voronoi_min_scale=v_min,
             voronoi_max_scale=v_max,
             cellsize=cellsize,
@@ -200,7 +217,7 @@ class SolverConfig:
             moire_blend_mode=moire_blend,
             solver_mode=solver_mode,
             sampling_mode=sampling_mode,
-            area_proportional=bool(self.area_proportional or solver_mode == "Area-Preserving"),
+            area_proportional=area_proportional,
             enforce_min_gap=bool(self.enforce_min_gap),
             gap_resolution_strategy=gap_strategy,
             center_grid=bool(self.center_grid),
@@ -257,6 +274,11 @@ class PatternSolver:
 
         cfg = config.validated(self.limits)
         warnings: list[str] = []
+        if cfg.solver_mode == "Error-Diffused" and cfg.grid_type not in ("Square", "Hexagonal"):
+            warnings.append(
+                "Error diffusion works on Square and Hexagonal grids only; "
+                "this grid used Area-Preserving sizing."
+            )
 
         if cfg.fill_percent <= 0.0:
             elapsed = (time.perf_counter() - t0) * 1000.0
@@ -278,31 +300,31 @@ class PatternSolver:
         solver_iterations = 0
         if cfg.grid_type == "Square":
             holes, solver_iterations = self._solve_square_grid(
-                raw_u8, sampled_field, norm_field, cfg, cancel_event
+                sampled_field, norm_field, cfg, cancel_event
             )
         elif cfg.grid_type == "Hexagonal":
             holes, solver_iterations = self._solve_hexagonal_grid(
-                raw_u8, sampled_field, norm_field, cfg, cancel_event
+                sampled_field, norm_field, cfg, cancel_event
             )
         elif cfg.grid_type == "Polar":
             holes, solver_iterations = self._solve_polar_grid(
-                raw_u8, sampled_field, norm_field, cfg, cancel_event
+                sampled_field, norm_field, cfg, cancel_event
             )
         elif cfg.grid_type == "Voronoi":
             holes, solver_iterations = self._solve_voronoi_grid(
-                raw_u8, sampled_field, norm_field, cfg, cancel_event
+                sampled_field, norm_field, cfg, cancel_event
             )
         elif cfg.grid_type == "Moiré":
             holes, solver_iterations = self._solve_moire_grid(
-                raw_u8, sampled_field, norm_field, cfg, cancel_event
+                sampled_field, norm_field, cfg, cancel_event
             )
         elif cfg.grid_type == "Adaptive Stipple":
             holes, solver_iterations = self._solve_adaptive_stipple(
-                raw_u8, sampled_field, norm_field, cfg, cancel_event
+                sampled_field, norm_field, cfg, cancel_event
             )
         else:
             holes, solver_iterations = self._solve_square_grid(
-                raw_u8, sampled_field, norm_field, cfg, cancel_event
+                sampled_field, norm_field, cfg, cancel_event
             )
 
         if cancel_event is not None and cancel_event.is_set():
@@ -310,7 +332,7 @@ class PatternSolver:
 
         # Apply fill percentage gating accurately
         if cfg.fill_percent < 100.0 and holes:
-            holes = self._apply_fill_gating(holes, raw_u8, cfg)
+            holes = self._apply_fill_gating(holes, sampled_field, cfg)
 
         # Global KD-tree spatial constraint & collision solver (for non-VoronoiCell holes)
         if cfg.enforce_min_gap and holes and cfg.grid_type != "Voronoi":
@@ -346,16 +368,35 @@ class PatternSolver:
 
     @staticmethod
     def _estimate_pitch(cfg: SolverConfig) -> float:
-        if cfg.grid_type in ("Voronoi", "Adaptive Stipple"):
+        if cfg.grid_type in ("Voronoi", "Adaptive Stipple") and cfg.voronoi_seeds > 0:
             area = max(
                 1e-6,
                 max(0.0, cfg.physical_width - 2 * cfg.border_distance)
                 * max(0.0, cfg.physical_height - 2 * cfg.border_distance),
             )
-            return math.sqrt(area / max(1, cfg.voronoi_seeds))
+            return math.sqrt(area / cfg.voronoi_seeds)
         if cfg.grid_type == "Moiré" and cfg.cellsize:
             return cfg.cellsize
         return max(min(cfg.horizontal_spacing, cfg.vertical_spacing), cfg.max_d + cfg.min_gap, 1e-3)
+
+    def _seed_count(
+        self, cfg: SolverConfig, width: float, height: float, *, auto_fill: float = 1.0
+    ) -> int:
+        """Configured seed count, or (when 0) one seed per hole-pitch cell like the regular grids."""
+        if cfg.voronoi_seeds > 0:
+            return cfg.voronoi_seeds
+        pitch = max(cfg.max_d + cfg.min_gap, 1e-3)
+        auto = int(round(auto_fill * max(0.0, width) * max(0.0, height) / (pitch * pitch)))
+        return max(1, min(self.limits.max_voronoi_seeds, auto))
+
+    @staticmethod
+    def _effective_dies(cfg: SolverConfig) -> np.ndarray | None:
+        """Sorted punch-die diameters usable for this config (those within [min_d, max_d] if any)."""
+        if not cfg.discrete_diameters:
+            return None
+        tools = np.sort(np.array(cfg.discrete_diameters, dtype=np.float64))
+        in_range = tools[(tools >= cfg.min_d - 1e-9) & (tools <= cfg.max_d + 1e-9)]
+        return in_range if in_range.size > 0 else tools
 
     @staticmethod
     def _prepare_tone_fields(
@@ -464,6 +505,21 @@ class PatternSolver:
         return np.clip(1.0 - mapped, 0.0, 1.0)
 
     @staticmethod
+    def _threshold_mask(tone_vals: np.ndarray, cfg: SolverConfig) -> np.ndarray:
+        """Return True where a hole may be placed under the grayscale threshold.
+
+        The threshold always removes holes from the tones that would get the *smallest*
+        holes first: the lightest areas when larger holes go to darker areas, the darkest
+        areas when larger holes go to lighter areas. 0 disables the cutoff.
+        """
+        t = cfg.threshold_grayscale
+        if t <= 0:
+            return np.ones(np.shape(tone_vals), dtype=bool)
+        if cfg.invert_mapping:
+            return tone_vals >= t
+        return tone_vals <= 255.0 - t
+
+    @staticmethod
     def _weights_to_diameters(weights: np.ndarray, cfg: SolverConfig) -> np.ndarray:
         """Convert hole weights [0, 1] to physical diameters using area or linear mapping."""
         w = np.clip(weights, 0.0, 1.0)
@@ -473,17 +529,14 @@ class PatternSolver:
         else:
             d = cfg.min_d + w * (cfg.max_d - cfg.min_d)
 
-        if cfg.discrete_diameters:
-            tools = np.array(cfg.discrete_diameters, dtype=np.float64)
-            in_range = tools[(tools >= cfg.min_d - 1e-9) & (tools <= cfg.max_d + 1e-9)]
-            if in_range.size > 0:
-                tools = in_range
+        tools = PatternSolver._effective_dies(cfg)
+        if tools is not None:
             idx = np.abs(d[:, None] - tools[None, :]).argmin(axis=1)
             d = tools[idx]
         return d
 
     def _apply_fill_gating(
-        self, holes: list[dict[str, Any]], raw_u8: np.ndarray, cfg: SolverConfig
+        self, holes: list[dict[str, Any]], tone_field: np.ndarray, cfg: SolverConfig
     ) -> list[dict[str, Any]]:
         """Filter holes to keep only the configured fill_percent coverage fraction."""
         if cfg.fill_percent >= 100.0:
@@ -494,13 +547,13 @@ class PatternSolver:
         xs = np.array([h["x"] for h in holes], dtype=np.float64)
         ys = np.array([h["y"] for h in holes], dtype=np.float64)
         pvals = self._sample_field(
-            raw_u8, xs, ys, cfg.physical_width, cfg.physical_height, "Bilinear"
+            tone_field, xs, ys, cfg.physical_width, cfg.physical_height, "Bilinear"
         )
         if cfg.invert_mapping:
-            thr = float(np.percentile(raw_u8, 100.0 - cfg.fill_percent))
+            thr = float(np.percentile(tone_field, 100.0 - cfg.fill_percent))
             keep = pvals >= thr
         else:
-            thr = float(np.percentile(raw_u8, cfg.fill_percent))
+            thr = float(np.percentile(tone_field, cfg.fill_percent))
             keep = pvals <= thr
         return [h for h, k in zip(holes, keep) if k]
 
@@ -631,7 +684,6 @@ class PatternSolver:
 
     def _solve_square_grid(
         self,
-        raw_u8: np.ndarray,
         sampled_field: np.ndarray,
         norm_field: np.ndarray,
         cfg: SolverConfig,
@@ -662,7 +714,6 @@ class PatternSolver:
                 X,
                 Y,
                 in_panel,
-                raw_u8,
                 sampled_field,
                 norm_field,
                 cfg,
@@ -676,14 +727,14 @@ class PatternSolver:
         if xs.size == 0:
             return [], 1
 
-        raw_vals = self._sample_field(
-            raw_u8, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
+        tone_vals = self._sample_field(
+            sampled_field, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
         )
         norm_vals = self._sample_field(
             norm_field, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
         )
 
-        valid = raw_vals >= cfg.threshold_grayscale
+        valid = self._threshold_mask(tone_vals, cfg)
         xs, ys, norm_vals = xs[valid], ys[valid], norm_vals[valid]
         if xs.size == 0:
             return [], 1
@@ -718,7 +769,6 @@ class PatternSolver:
 
     def _solve_hexagonal_grid(
         self,
-        raw_u8: np.ndarray,
         sampled_field: np.ndarray,
         norm_field: np.ndarray,
         cfg: SolverConfig,
@@ -756,7 +806,6 @@ class PatternSolver:
                 X,
                 Y,
                 in_panel,
-                raw_u8,
                 sampled_field,
                 norm_field,
                 cfg,
@@ -770,14 +819,14 @@ class PatternSolver:
         if xs.size == 0:
             return [], 1
 
-        raw_vals = self._sample_field(
-            raw_u8, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
+        tone_vals = self._sample_field(
+            sampled_field, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
         )
         norm_vals = self._sample_field(
             norm_field, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
         )
 
-        valid = raw_vals >= cfg.threshold_grayscale
+        valid = self._threshold_mask(tone_vals, cfg)
         xs, ys, norm_vals = xs[valid], ys[valid], norm_vals[valid]
         if xs.size == 0:
             return [], 1
@@ -794,7 +843,6 @@ class PatternSolver:
         X: np.ndarray,
         Y: np.ndarray,
         in_panel: np.ndarray,
-        raw_u8: np.ndarray,
         sampled_field: np.ndarray,
         norm_field: np.ndarray,
         cfg: SolverConfig,
@@ -809,8 +857,11 @@ class PatternSolver:
         and discrete CNC punch die tables by diffusing residual open-area error to neighbors.
         """
         nrows, ncols = X.shape
-        raw_vals = self._sample_field(
-            raw_u8, X, Y, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
+        allowed = self._threshold_mask(
+            self._sample_field(
+                sampled_field, X, Y, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
+            ),
+            cfg,
         )
         norm_vals = self._sample_field(
             norm_field, X, Y, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
@@ -822,10 +873,8 @@ class PatternSolver:
 
         tools_with_zero: np.ndarray | None = None
         tool_areas: np.ndarray | None = None
-        if cfg.discrete_diameters:
-            t_arr = np.array(cfg.discrete_diameters, dtype=np.float64)
-            in_range = t_arr[(t_arr >= cfg.min_d - 1e-9) & (t_arr <= cfg.max_d + 1e-9)]
-            tools = in_range if in_range.size > 0 else t_arr
+        tools = self._effective_dies(cfg)
+        if tools is not None:
             tools_with_zero = np.concatenate(([0.0], tools))
             tool_areas = (tools_with_zero ** 2) / d_max2
 
@@ -843,7 +892,7 @@ class PatternSolver:
             row_is_odd = ((j_min + r) % 2) != 0
 
             for c in col_iter:
-                if not in_panel[r, c] or raw_vals[r, c] < cfg.threshold_grayscale:
+                if not in_panel[r, c] or not allowed[r, c]:
                     continue
 
                 desired = target_a[r, c] + err_buf[r, c]
@@ -906,7 +955,6 @@ class PatternSolver:
 
     def _solve_polar_grid(
         self,
-        raw_u8: np.ndarray,
         sampled_field: np.ndarray,
         norm_field: np.ndarray,
         cfg: SolverConfig,
@@ -925,8 +973,22 @@ class PatternSolver:
         max_radius = max(math.hypot(x - cx, y - cy) for x, y in corners)
         min_pitch = max(cfg.max_d + cfg.min_gap, 1e-4)
 
-        ring_spacing = max(max_radius / cfg.num_rings, min_pitch)
-        actual_rings = min(cfg.num_rings, int(math.floor(max_radius / ring_spacing)))
+        if cfg.num_rings > 0:
+            ring_spacing = max(max_radius / cfg.num_rings, min_pitch)
+            actual_rings = min(cfg.num_rings, int(math.floor(max_radius / ring_spacing)))
+        else:
+            ring_spacing = min_pitch
+            actual_rings = int(math.floor(max_radius / ring_spacing))
+
+        if cfg.angular_steps > 0:
+            estimated = actual_rings * cfg.angular_steps + 1.0
+        else:
+            estimated = math.pi * (actual_rings * ring_spacing) ** 2 / (min_pitch * ring_spacing)
+        if estimated > self.limits.max_grid_candidates:
+            raise ResourceLimitError(
+                f"Polar candidate count (~{int(estimated):,}) exceeds safety limit "
+                f"({self.limits.max_grid_candidates:,}). Increase hole spacing or reduce panel size."
+            )
 
         xs_list: list[np.ndarray] = []
         ys_list: list[np.ndarray] = []
@@ -946,7 +1008,7 @@ class PatternSolver:
                 max_pts = 1
             else:
                 max_pts = max(1, int(math.floor(math.pi / math.asin(ratio))))
-            steps = min(cfg.angular_steps, max_pts)
+            steps = max_pts if cfg.angular_steps <= 0 else min(cfg.angular_steps, max_pts)
             if steps <= 0:
                 continue
 
@@ -972,13 +1034,13 @@ class PatternSolver:
         xs = np.concatenate(xs_list)
         ys = np.concatenate(ys_list)
 
-        raw_vals = self._sample_field(
-            raw_u8, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
+        tone_vals = self._sample_field(
+            sampled_field, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
         )
         norm_vals = self._sample_field(
             norm_field, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
         )
-        valid = raw_vals >= cfg.threshold_grayscale
+        valid = self._threshold_mask(tone_vals, cfg)
         xs, ys, norm_vals = xs[valid], ys[valid], norm_vals[valid]
         if xs.size == 0:
             return [], 1
@@ -1043,34 +1105,115 @@ class PatternSolver:
                 )
             ]
 
-        # Mirror points across the 4 walls; every mirrored wall becomes an exact Voronoi bisector
-        left_m = np.column_stack([2.0 * left - points[:, 0], points[:, 1]])
-        right_m = np.column_stack([2.0 * right - points[:, 0], points[:, 1]])
-        top_m = np.column_stack([points[:, 0], 2.0 * top - points[:, 1]])
-        bottom_m = np.column_stack([points[:, 0], 2.0 * bottom - points[:, 1]])
-        augmented = np.vstack([points, left_m, right_m, top_m, bottom_m])
-
-        vor = Voronoi(augmented)
-        cells: list[np.ndarray] = []
-        for idx in range(n):
-            reg_idx = vor.point_region[idx]
-            if reg_idx == -1:
-                cells.append(np.empty((0, 2), dtype=np.float64))
-                continue
-            reg = vor.regions[reg_idx]
-            if not reg or -1 in reg or len(reg) < 3:
-                cells.append(np.empty((0, 2), dtype=np.float64))
-                continue
-            verts = vor.vertices[reg].copy()
-            verts[:, 0] = np.clip(verts[:, 0], left, right)
-            verts[:, 1] = np.clip(verts[:, 1], top, bottom)
-            # Order vertices consistently around their mean (CCW)
-            mx = float(np.mean(verts[:, 0]))
-            my = float(np.mean(verts[:, 1]))
-            angles = np.arctan2(verts[:, 1] - my, verts[:, 0] - mx)
-            verts = verts[np.argsort(angles)]
-            cells.append(verts)
+        # Only seeds near a wall can have cells reaching it, so mirror just those first; fall
+        # back to mirroring every seed if any cell comes out open or crosses a wall.
+        spacing = math.sqrt(max((right - left) * (bottom - top), 1e-12) / n)
+        cells = PatternSolver._mirrored_voronoi_cells(
+            points, left, right, top, bottom, margin=3.0 * spacing
+        )
+        if cells is None:
+            cells = PatternSolver._mirrored_voronoi_cells(
+                points, left, right, top, bottom, margin=math.inf
+            )
         return cells
+
+    @staticmethod
+    def _mirrored_voronoi_cells(
+        points: np.ndarray, left: float, right: float, top: float, bottom: float, *, margin: float
+    ) -> list[np.ndarray] | None:
+        """Bounded cells from seeds mirrored across walls closer than ``margin``.
+
+        Every mirrored wall becomes an exact Voronoi bisector. With a finite margin, returns
+        None when any cell is unbounded or pokes outside the box (a needed mirror was skipped).
+        """
+        n = points.shape[0]
+        partial = math.isfinite(margin)
+        mirrors = [points]
+        for near, mirrored in (
+            (points[:, 0] - left < margin, np.column_stack([2.0 * left - points[:, 0], points[:, 1]])),
+            (right - points[:, 0] < margin, np.column_stack([2.0 * right - points[:, 0], points[:, 1]])),
+            (points[:, 1] - top < margin, np.column_stack([points[:, 0], 2.0 * top - points[:, 1]])),
+            (bottom - points[:, 1] < margin, np.column_stack([points[:, 0], 2.0 * bottom - points[:, 1]])),
+        ):
+            mirrors.append(mirrored[near])
+        try:
+            vor = Voronoi(np.vstack(mirrors))
+        except QhullError:
+            if partial:
+                return None
+            raise
+
+        empty = np.empty((0, 2), dtype=np.float64)
+        regions = [
+            vor.regions[r] if r != -1 else [] for r in vor.point_region[:n]
+        ]
+        valid_idx = [i for i, reg in enumerate(regions) if len(reg) >= 3 and -1 not in reg]
+        if partial and len(valid_idx) < n:
+            return None
+        cells: list[np.ndarray] = [empty] * n
+        if not valid_idx:
+            return cells
+
+        # Clip and CCW-order every cell's vertices around its mean in one vectorized pass
+        counts = np.array([len(regions[i]) for i in valid_idx], dtype=np.intp)
+        flat = np.fromiter(
+            (v for i in valid_idx for v in regions[i]), dtype=np.intp, count=int(counts.sum())
+        )
+        verts = vor.vertices[flat]
+        if partial:
+            tol = 1e-6 * max(right - left, bottom - top, 1.0)
+            if (
+                verts[:, 0].min() < left - tol
+                or verts[:, 0].max() > right + tol
+                or verts[:, 1].min() < top - tol
+                or verts[:, 1].max() > bottom + tol
+            ):
+                return None
+        verts[:, 0] = np.clip(verts[:, 0], left, right)
+        verts[:, 1] = np.clip(verts[:, 1], top, bottom)
+        starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
+        cell_id = np.repeat(np.arange(counts.size), counts)
+        mx = np.add.reduceat(verts[:, 0], starts) / counts
+        my = np.add.reduceat(verts[:, 1], starts) / counts
+        angles = np.arctan2(verts[:, 1] - my[cell_id], verts[:, 0] - mx[cell_id])
+        verts = verts[np.lexsort((angles, cell_id))]
+        for i, cell in zip(valid_idx, np.split(verts, starts[1:])):
+            cells[i] = cell
+        return cells
+
+    @staticmethod
+    def _cells_area_and_centroid(
+        cells: list[np.ndarray],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Vectorized ``_polygon_area_and_centroid`` for many polygons (fewer than 3 vertices -> 0)."""
+        n = len(cells)
+        area = np.zeros(n)
+        cx = np.zeros(n)
+        cy = np.zeros(n)
+        counts = np.array([c.shape[0] for c in cells], dtype=np.intp)
+        ok = np.flatnonzero(counts >= 3)
+        if ok.size == 0:
+            return area, cx, cy
+
+        cnt = counts[ok]
+        verts = np.concatenate([cells[i] for i in ok])
+        starts = np.concatenate(([0], np.cumsum(cnt)[:-1]))
+        nxt = np.arange(verts.shape[0]) + 1
+        nxt[starts + cnt - 1] = starts
+        x, y = verts[:, 0], verts[:, 1]
+        xn, yn = x[nxt], y[nxt]
+        cross = x * yn - xn * y
+        signed = 0.5 * np.add.reduceat(cross, starts)
+        good = np.abs(signed) >= 1e-12
+        safe = np.where(good, signed, 1.0)
+        area[ok] = np.where(good, np.abs(signed), 0.0)
+        cx[ok] = np.where(
+            good, np.add.reduceat((x + xn) * cross, starts) / (6.0 * safe), np.add.reduceat(x, starts) / cnt
+        )
+        cy[ok] = np.where(
+            good, np.add.reduceat((y + yn) * cross, starts) / (6.0 * safe), np.add.reduceat(y, starts) / cnt
+        )
+        return area, cx, cy
 
     def _importance_seed_points(
         self,
@@ -1136,7 +1279,6 @@ class PatternSolver:
 
     def _solve_voronoi_grid(
         self,
-        raw_u8: np.ndarray,
         sampled_field: np.ndarray,
         norm_field: np.ndarray,
         cfg: SolverConfig,
@@ -1151,8 +1293,9 @@ class PatternSolver:
 
         rng = np.random.default_rng(cfg.random_seed)
         density_bias = 0.65 if cfg.solver_mode == "Relaxed (Lloyd/Force)" else 0.0
+        n_seeds = self._seed_count(cfg, right - left, bottom - top)
         points = self._importance_seed_points(
-            cfg.voronoi_seeds, left, right, top, bottom, norm_field, cfg, rng, density_bias=density_bias
+            n_seeds, left, right, top, bottom, norm_field, cfg, rng, density_bias=density_bias
         )
         if points.shape[0] == 0:
             return [], 0
@@ -1172,13 +1315,10 @@ class PatternSolver:
             if it == n_iters:
                 break
             new_pts = points.copy()
-            for idx, verts in enumerate(cells):
-                if verts.shape[0] < 3:
-                    continue
-                area, cx, cy = self._polygon_area_and_centroid(verts)
-                if area > 1e-12:
-                    new_pts[idx, 0] = min(right - eps_x, max(left + eps_x, cx))
-                    new_pts[idx, 1] = min(bottom - eps_y, max(top + eps_y, cy))
+            areas, cxs, cys = self._cells_area_and_centroid(cells)
+            moved = areas > 1e-12
+            new_pts[moved, 0] = np.clip(cxs[moved], left + eps_x, right - eps_x)
+            new_pts[moved, 1] = np.clip(cys[moved], top + eps_y, bottom - eps_y)
             # Stop early if converged
             max_move = float(np.max(np.hypot(new_pts[:, 0] - points[:, 0], new_pts[:, 1] - points[:, 1])))
             points = new_pts
@@ -1187,21 +1327,19 @@ class PatternSolver:
                 break
 
         # Vectorized sampling at all valid Voronoi cell centroids
-        valid_cells: list[tuple[np.ndarray, float, float]] = []
-        for verts in cells:
-            if verts.shape[0] < 3:
-                continue
-            area, cx, cy = self._polygon_area_and_centroid(verts)
-            if area > 1e-12:
-                valid_cells.append((verts, cx, cy))
-
-        if not valid_cells:
+        areas, all_cx, all_cy = self._cells_area_and_centroid(cells)
+        keep_cells = np.flatnonzero(areas > 1e-12)
+        if keep_cells.size == 0:
             return [], completed_iters
 
-        cxs = np.array([c[1] for c in valid_cells], dtype=np.float64)
-        cys = np.array([c[2] for c in valid_cells], dtype=np.float64)
-        raw_vals = self._sample_field(
-            raw_u8, cxs, cys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
+        cxs = all_cx[keep_cells]
+        cys = all_cy[keep_cells]
+        valid_cells = [(cells[i], float(all_cx[i]), float(all_cy[i])) for i in keep_cells]
+        allowed = self._threshold_mask(
+            self._sample_field(
+                sampled_field, cxs, cys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
+            ),
+            cfg,
         )
         norm_vals = self._sample_field(
             norm_field, cxs, cys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
@@ -1213,20 +1351,9 @@ class PatternSolver:
         min_r = cfg.min_d * 0.5
         max_r = cfg.max_d * 0.5
 
-        for (verts, cx, cy), raw_val, w in zip(valid_cells, raw_vals, weights):
-            if raw_val < cfg.threshold_grayscale:
+        for (verts, cx, cy), is_allowed, w in zip(valid_cells, allowed, weights):
+            if not is_allowed:
                 continue
-
-            # Area-proportional or linear cell scale
-            if cfg.area_proportional:
-                s2 = (cfg.voronoi_min_scale ** 2) + float(w) * (
-                    (cfg.voronoi_max_scale ** 2) - (cfg.voronoi_min_scale ** 2)
-                )
-                target_scale = math.sqrt(max(0.0, s2))
-            else:
-                target_scale = cfg.voronoi_min_scale + float(w) * (
-                    cfg.voronoi_max_scale - cfg.voronoi_min_scale
-                )
 
             # Exact edge-inradius guarantees adjacent scaled cells keep >= min_gap web thickness
             inradius = self._polygon_inradius(verts, cx, cy)
@@ -1240,7 +1367,16 @@ class PatternSolver:
                 continue
 
             max_diam_scale = max_r / mean_vdist
-            final_scale = min(target_scale, max_gap_scale, max_diam_scale)
+            # Fit the configured scale range inside what this cell can hold, keeping its
+            # min/max ratio, so tone still varies when the cell caps the largest hole.
+            hi = min(cfg.voronoi_max_scale, max_gap_scale, max_diam_scale)
+            if hi <= 0.0:
+                continue
+            lo = min(cfg.voronoi_min_scale, hi * cfg.voronoi_min_scale / cfg.voronoi_max_scale)
+            if cfg.area_proportional:
+                final_scale = math.sqrt(max(0.0, lo * lo + float(w) * (hi * hi - lo * lo)))
+            else:
+                final_scale = lo + float(w) * (hi - lo)
             if final_scale <= 0.0:
                 continue
 
@@ -1280,7 +1416,6 @@ class PatternSolver:
 
     def _solve_moire_grid(
         self,
-        raw_u8: np.ndarray,
         sampled_field: np.ndarray,
         norm_field: np.ndarray,
         cfg: SolverConfig,
@@ -1346,13 +1481,13 @@ class PatternSolver:
         else:
             moire_norm = np.full_like(moire, 0.5)
 
-        raw_vals = self._sample_field(
-            raw_u8, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
+        tone_vals = self._sample_field(
+            sampled_field, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
         )
         norm_vals = self._sample_field(
             norm_field, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
         )
-        valid = raw_vals >= cfg.threshold_grayscale
+        valid = self._threshold_mask(tone_vals, cfg)
         xs, ys, norm_vals, moire_norm = xs[valid], ys[valid], norm_vals[valid], moire_norm[valid]
         if xs.size == 0:
             return [], 1
@@ -1370,7 +1505,6 @@ class PatternSolver:
 
     def _solve_adaptive_stipple(
         self,
-        raw_u8: np.ndarray,
         sampled_field: np.ndarray,
         norm_field: np.ndarray,
         cfg: SolverConfig,
@@ -1389,7 +1523,11 @@ class PatternSolver:
             10,
             int(((right - left) * (bottom - top)) / max((cfg.min_d + cfg.min_gap) ** 2, 1e-4)),
         )
-        n_seeds = min(cfg.voronoi_seeds, max_packable, self.limits.max_voronoi_seeds)
+        n_seeds = min(
+            self._seed_count(cfg, right - left, bottom - top, auto_fill=_STIPPLE_AUTO_FILL),
+            max_packable,
+            self.limits.max_voronoi_seeds,
+        )
 
         points = self._importance_seed_points(
             n_seeds, left, right, top, bottom, norm_field, cfg, rng, density_bias=0.78
@@ -1409,27 +1547,26 @@ class PatternSolver:
             cells = self._compute_bounded_voronoi_cells(points, left, right, top, bottom)
             completed_iters = it + 1
             new_pts = points.copy()
-            for idx, verts in enumerate(cells):
-                if verts.shape[0] < 3:
-                    continue
-                area, cx, cy = self._polygon_area_and_centroid(verts)
-                if area > 1e-12:
-                    # Smooth relaxation step preserves importance density while eliminating clumps
-                    nx = 0.35 * points[idx, 0] + 0.65 * cx
-                    ny = 0.35 * points[idx, 1] + 0.65 * cy
-                    new_pts[idx, 0] = min(right - eps_x, max(left + eps_x, nx))
-                    new_pts[idx, 1] = min(bottom - eps_y, max(top + eps_y, ny))
+            areas, cxs, cys = self._cells_area_and_centroid(cells)
+            moved = areas > 1e-12
+            # Smooth relaxation step preserves importance density while eliminating clumps
+            new_pts[moved, 0] = np.clip(
+                0.35 * points[moved, 0] + 0.65 * cxs[moved], left + eps_x, right - eps_x
+            )
+            new_pts[moved, 1] = np.clip(
+                0.35 * points[moved, 1] + 0.65 * cys[moved], top + eps_y, bottom - eps_y
+            )
             points = new_pts
 
         xs = points[:, 0]
         ys = points[:, 1]
-        raw_vals = self._sample_field(
-            raw_u8, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
+        tone_vals = self._sample_field(
+            sampled_field, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
         )
         norm_vals = self._sample_field(
             norm_field, xs, ys, cfg.physical_width, cfg.physical_height, cfg.sampling_mode
         )
-        valid = raw_vals >= cfg.threshold_grayscale
+        valid = self._threshold_mask(tone_vals, cfg)
         xs, ys, norm_vals = xs[valid], ys[valid], norm_vals[valid]
         if xs.size == 0:
             return [], completed_iters
@@ -1465,6 +1602,8 @@ class PatternSolver:
         min_gap = cfg.min_gap
         tol = 1e-7
         iters = 0
+        dies = self._effective_dies(cfg)
+        die_radii = dies * 0.5 if dies is not None else None
 
         # Step 1: Optional repulsive force relaxation to separate overlapping centers cleanly
         if strategy == "Relax":
@@ -1614,6 +1753,11 @@ class PatternSolver:
                     new_rj = avail * (srj / rsum)
                     np.minimum.at(rs, sci, new_ri)
                     np.minimum.at(rs, scj, new_rj)
+                    if die_radii is not None:
+                        # A shrunk hole must still match a real punch: snap down to a die or drop it.
+                        pick = np.searchsorted(die_radii, rs + 1e-9, side="right") - 1
+                        alive[pick < 0] = False
+                        rs = np.where(pick >= 0, die_radii[np.maximum(pick, 0)], rs)
                     # Drop any hole forced below min_r
                     alive[rs < min_r - 1e-7] = False
 
@@ -1638,6 +1782,28 @@ class PatternSolver:
     # -----------------------------------------------------------------------
     # Engineering & Quality Metrics
     # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _unit_shape(
+        hole: dict[str, Any], cache: dict[int, tuple[float, float] | None]
+    ) -> tuple[float, float] | None:
+        """(area, perimeter) of a hole's unit-normalized custom shape; scale by r^2 and r."""
+        custom = hole.get("custom_shape_data")
+        key = id(custom)
+        if key not in cache:
+            cache[key] = None
+            pts = custom.get("points") if isinstance(custom, dict) else None
+            if not pts and isinstance(custom, dict) and custom.get("type") == "path" and custom.get("d"):
+                try:
+                    pts = sample_svg_path_to_polygon(custom["d"])
+                except HolioError:
+                    pts = None
+            if pts and len(pts) >= 3:
+                verts = np.asarray(pts, dtype=np.float64)
+                area, _, _ = PatternSolver._polygon_area_and_centroid(verts)
+                edges = np.roll(verts, -1, axis=0) - verts
+                cache[key] = (area, float(np.sum(np.hypot(edges[:, 0], edges[:, 1]))))
+        return cache[key]
 
     def _compute_metrics(
         self,
@@ -1666,6 +1832,7 @@ class PatternSolver:
         ys = np.empty(n, dtype=np.float64)
         rs = np.empty(n, dtype=np.float64)
         is_voronoi_cells = True
+        unit_shapes: dict[int, tuple[float, float] | None] = {}
 
         for i, h in enumerate(holes):
             x = float(h["x"])
@@ -1698,6 +1865,9 @@ class PatternSolver:
                 sides = max(3, int(h.get("num_sides") or 6))
                 total_area += 0.5 * sides * (r ** 2) * math.sin(2.0 * math.pi / sides)
                 total_cut += 2.0 * sides * r * math.sin(math.pi / sides)
+            elif stype == "CustomPath" and (unit := self._unit_shape(h, unit_shapes)) is not None:
+                total_area += unit[0] * r * r
+                total_cut += unit[1] * r
             else:
                 total_area += math.pi * (r ** 2)
                 total_cut += 2.0 * math.pi * r

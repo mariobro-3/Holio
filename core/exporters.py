@@ -98,6 +98,49 @@ class Exporters:
         ]
 
     @staticmethod
+    def _splat_disks(coverage: np.ndarray, cx: np.ndarray, cy: np.ndarray, r: np.ndarray) -> None:
+        """Add exact anti-aliased disk coverage (pixel units) for many holes at once.
+
+        Pillow snaps shapes to whole pixels and fills both edges inclusively, which renders
+        small holes up to ~70% too large; each disk here deposits exactly pi * r^2.
+        """
+        h_px, w_px = coverage.shape
+        side = np.ceil(2.0 * r + 2.0).astype(np.int64)
+        for p in np.unique(side):
+            group = np.flatnonzero(side == p)
+            offsets = np.arange(p)
+            batch = max(1, 2_000_000 // int(p * p))
+            for start in range(0, group.size, batch):
+                sel = group[start : start + batch]
+                px = np.floor(cx[sel] - p / 2.0).astype(np.int64)[:, None] + offsets[None, :]
+                py = np.floor(cy[sel] - p / 2.0).astype(np.int64)[:, None] + offsets[None, :]
+                dx = (px + 0.5) - cx[sel, None]
+                dy = (py + 0.5) - cy[sel, None]
+                dist = np.sqrt(dy[:, :, None] ** 2 + dx[:, None, :] ** 2)
+                cov = np.clip(r[sel, None, None] - dist + 0.5, 0.0, 1.0)
+                scale = np.pi * r[sel] ** 2 / np.maximum(cov.sum(axis=(1, 2)), 1e-12)
+                cov = np.minimum(cov * scale[:, None, None], 1.0)
+                yy = np.broadcast_to(py[:, :, None], cov.shape)
+                xx = np.broadcast_to(px[:, None, :], cov.shape)
+                inside = (cov > 0) & (xx >= 0) & (xx < w_px) & (yy >= 0) & (yy < h_px)
+                np.add.at(coverage, (yy[inside], xx[inside]), cov[inside])
+
+    @staticmethod
+    def _raster_inset(
+        points: list[tuple[float, float]], pixels: float = 0.35
+    ) -> list[tuple[float, float]]:
+        """Pull polygon vertices inward by ~``pixels``: Pillow fills edge pixels inclusively."""
+        v = np.asarray(points, dtype=np.float64)
+        x, y = v[:, 0], v[:, 1]
+        area = 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y)))
+        perimeter = float(np.sum(np.hypot(np.roll(x, -1) - x, np.roll(y, -1) - y)))
+        if area <= 1e-12 or perimeter <= 0.0:
+            return points
+        k = max(0.0, 1.0 - pixels * perimeter / (2.0 * area))
+        cx, cy = float(x.mean()), float(y.mean())
+        return [(cx + (px - cx) * k, cy + (py - cy) * k) for px, py in points]
+
+    @staticmethod
     def _dedupe_consecutive_points(
         points: list[tuple[float, float]], eps: float = 1e-9
     ) -> list[tuple[float, float]]:
@@ -263,10 +306,15 @@ class Exporters:
 
             canvas_w = int(w_px * ss)
             canvas_h = int(h_px * ss)
-
-            png_img = Image.new("RGB", (canvas_w, canvas_h), "white")
-            draw = ImageDraw.Draw(png_img)
+            out_ppi = w_px / pw
             ppi = canvas_w / pw
+
+            # Round holes are splatted with exact anti-aliased coverage at output resolution;
+            # polygonal holes are filled on a supersampled mask and box-averaged down.
+            coverage = np.zeros((h_px, w_px), dtype=np.float32)
+            disks: list[tuple[float, float, float]] = []
+            shape_mask: Image.Image | None = None
+            shape_draw: ImageDraw.ImageDraw | None = None
 
             for hole in holes_data:
                 if not isinstance(hole, dict):
@@ -278,20 +326,16 @@ class Exporters:
                 if r_in <= 0:
                     continue
 
-                cx_px = x_in * ppi
-                cy_px = y_in * ppi
-                r_px = r_in * ppi
                 shape_type = hole.get("shape_type", "Circle")
-
                 if shape_type == "Circle" or (shape_type == "Custom" and not hole.get("custom_shape_data")):
-                    draw.ellipse((cx_px - r_px, cy_px - r_px, cx_px + r_px, cy_px + r_px), fill="black")
-                elif shape_type == "CustomPath":
+                    disks.append((x_in * out_ppi, y_in * out_ppi, r_in * out_ppi))
+                    continue
+                if shape_type == "CustomPath":
                     poly = self._get_custom_polygon_points(hole)
-                    if poly and len(poly) >= 3:
-                        pts = [(px * ppi, py * ppi) for px, py in poly]
-                        draw.polygon(pts, fill="black")
-                    else:
-                        draw.ellipse((cx_px - r_px, cy_px - r_px, cx_px + r_px, cy_px + r_px), fill="black")
+                    if not poly or len(poly) < 3:
+                        disks.append((x_in * out_ppi, y_in * out_ppi, r_in * out_ppi))
+                        continue
+                    pts = [(px * ppi, py * ppi) for px, py in poly]
                 elif shape_type == "VoronoiCell":
                     vertices = hole.get("vertices") or []
                     pts = [
@@ -299,22 +343,32 @@ class Exporters:
                         for vx, vy in vertices
                         if is_finite_number(vx) and is_finite_number(vy)
                     ]
-                    if len(pts) >= 3:
-                        draw.polygon(pts, fill="black")
+                    if len(pts) < 3:
+                        continue
                 else:
-                    num_sides = self._safe_num_sides(hole)
-                    rot = self._safe_rotation_deg(hole)
-                    pts = self._regular_polygon_points(cx_px, cy_px, r_px, num_sides, rot)
-                    if len(pts) >= 3:
-                        draw.polygon(pts, fill="black")
+                    pts = self._regular_polygon_points(
+                        x_in * ppi,
+                        y_in * ppi,
+                        r_in * ppi,
+                        self._safe_num_sides(hole),
+                        self._safe_rotation_deg(hole),
+                    )
 
-            if ss > 1:
-                resample = (
-                    Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
-                )
-                png_img = png_img.resize((w_px, h_px), resample)
+                if shape_draw is None:
+                    shape_mask = Image.new("L", (canvas_w, canvas_h), 0)
+                    shape_draw = ImageDraw.Draw(shape_mask)
+                shape_draw.polygon(self._raster_inset(pts), fill=255)
 
-            return png_img
+            if disks:
+                arr = np.asarray(disks, dtype=np.float64)
+                self._splat_disks(coverage, arr[:, 0], arr[:, 1], arr[:, 2])
+            if shape_mask is not None:
+                if ss > 1:
+                    shape_mask = shape_mask.resize((w_px, h_px), Image.Resampling.BOX)
+                coverage += np.asarray(shape_mask, dtype=np.float32) / 255.0
+
+            gray = np.rint(255.0 * (1.0 - np.clip(coverage, 0.0, 1.0))).astype(np.uint8)
+            return Image.fromarray(gray).convert("RGB")
         except HolioError:
             raise
         except Exception as exc:
