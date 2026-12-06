@@ -24,16 +24,17 @@ Holio transforms grayscale image intensity into hole sizes and positions, offeri
 - **Voronoi Grid**: Bounded mirrored-wall cellular tessellation with density-weighted Lloyd CVT relaxation and edge-inradius clearance
 - **Moire Grid**: Analytical interference patterns with adjustable frequencies and isotropic scaling
 - **Adaptive Stipple**: Importance-sampled blue-noise distribution with Lloyd/force relaxation
+- Polar rings/holes per ring and Voronoi/Stipple seed counts default to **Auto**, which spaces them by the hole pitch so every grid type produces a picture with comparable density
 
 Additional pattern & solver controls:
-- Solver modes: **Area-Preserving** (\(A \propto d^2\)), **Standard**, **Relaxed (Lloyd/Force)**, and **Error-Diffused** (serpentine Floyd-Steinberg & hexagonal halftone diffusion)
+- Solver modes: **Area-Preserving** (hole area follows tone, \(A \propto d^2\)), **Standard** (hole diameter follows tone), **Relaxed (Lloyd/Force)** (relaxes Voronoi and Stipple seeds; regular grids are already evenly spaced), and **Error-Diffused** (serpentine Floyd-Steinberg & hexagonal halftone diffusion on Square and Hexagonal grids; other grids fall back to Area-Preserving and say so)
 - Anti-aliased **Area Average**, **Bilinear**, and **Point** image sampling
 - Global **KD-tree minimum-gap constraint solver** (`Shrink`, `Relax`, or `Prune`) guaranteeing zero hole overlaps
 - Optional **discrete CNC tooling / punch die sizes**
 - Real-time manufacturing metrics (hole count, open area %, minimum achieved gap, cut perimeter length, solve time)
 - Grid rotation at any angle around the panel center
 - Power-law and other intensity mapping functions
-- Configurable minimum and maximum hole diameter, dark/light percentile clipping, and grayscale threshold
+- Configurable minimum and maximum hole diameter, dark/light percentile clipping, and a grayscale threshold that leaves the faintest areas (the ones that would get the smallest holes) solid
 - Border distance control and optional partial edge holes
 - Custom SVG hole shapes (circle, polygon, safely sanitized SVG paths)
 
@@ -46,12 +47,17 @@ Additional pattern & solver controls:
 
 ### Export Formats
 - **SVG**: Vector graphics with precise dimensions
-- **PNG**: High-resolution raster with anti-aliasing
+- **PNG**: High-resolution raster with exact anti-aliased hole coverage (the preview and PNG match the cut geometry's open area)
 - **DXF**: CAD format (R2018) with organized layers for CNC manufacturing
 
 ### User Interface
-- Dockable control panels
-- Collapsible preview sections
+- Dark theme by default (switch with the toolbar's Light/Dark mode button; your choice is remembered)
+- Drag and drop an image onto the window to open it
+- Live metric chips above the pattern (holes, open area, minimum gap, overlaps, cut length)
+- Dockable control panel with collapsible sections, aligned fields, and live slider values
+- Mouse wheel scrolls the control panel instead of changing values you did not click; typed values apply on Enter
+- Panel aspect-ratio lock so the image is never stretched onto the panel
+- Collapsible preview sections that resize with the window
 - Fullscreen viewer with zoom and pan
 - Comprehensive keyboard shortcuts
 - Log viewer for debugging
@@ -113,7 +119,7 @@ The executable will be created in the `dist` folder as `Holio.exe`. This single-
 
 ### Basic Workflow
 
-1. **Open Image**: File → Open Image (Ctrl+O)
+1. **Open Image**: File → Open Image (Ctrl+O), or drag an image onto the window
 2. **Adjust Processing**: Use the Controls panel to modify image processing parameters
 3. **Configure Pattern**: Select grid type and adjust hole size, spacing, and other parameters
 4. **Preview**: View the result in the Preview panel; use zoom and fullscreen for detailed inspection
@@ -199,7 +205,7 @@ Use File → Save Project (Ctrl+S) and File → Load Project (Ctrl+L).
 ### Application Settings
 
 Access via Edit → Settings:
-- **Theme**: Choose between Light and Dark themes
+- **Theme**: Choose between Light and Dark themes (Dark is the default; the choice persists between launches)
 - **Analytics**: Opt-in to anonymous usage logging (local only)
 
 Settings are persisted between sessions.

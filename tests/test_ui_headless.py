@@ -11,6 +11,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 from PIL import Image
+from PyQt6.QtCore import QPoint, QPointF, Qt
+from PyQt6.QtGui import QWheelEvent
 from PyQt6.QtWidgets import QApplication
 
 from core.security import SecurityError
@@ -105,7 +107,9 @@ class TestHeadlessUI:
             lambda: len(window.app_state.holes_data) > 0 and window.app_state.last_metrics is not None,
         )
         assert window.app_state.last_metrics.overlap_count == 0
-        assert "Open Area:" in window.status_bar.currentMessage()
+        assert "Pattern ready" in window.status_bar.currentMessage()
+        assert window.metric_chips["open"].text().endswith("% open")
+        assert window.canvas_stack.currentWidget() is window.final_image_scroll
 
         # Setting blur_radius MUST trigger image reprocessing (previously did nothing!)
         prev_proc_id = window._proc_request_id
@@ -120,6 +124,9 @@ class TestHeadlessUI:
             lambda: len(window.app_state.holes_data) == 0 and len(window._active_workers) == 0,
         )
         assert window.original_pixmap is None
+        assert window.canvas_stack.currentWidget() is window.empty_state
+        assert not window.empty_open_button.isVisibleTo(window.empty_state)
+        assert all(chip.isHidden() for chip in window.metric_chips.values())
 
     def test_project_save_load_roundtrip_and_security_rejection(self, qapp, window, tmp_path: Path):
         img_path = tmp_path / "sample.png"
@@ -158,6 +165,84 @@ class TestHeadlessUI:
         )
         with pytest.raises(SecurityError):
             window._load_project_from_path(str(evil_proj))
+
+    def test_threshold_slider_updates_state_and_explains_effect(self, window):
+        window.threshold_slider.setValue(100)
+        assert window.app_state["threshold_grayscale"] == 100
+        assert "lighter than 155" in window.threshold_hint.text()
+
+        window.larger_for_combo.setCurrentText("Lighter areas")
+        assert "darker than 100" in window.threshold_hint.text()
+
+        window.threshold_slider.setValue(0)
+        assert window.threshold_hint.text().startswith("Off")
+
+    def test_wheel_over_unfocused_control_does_not_change_it(self, window):
+        def wheel_up() -> QWheelEvent:
+            return QWheelEvent(
+                QPointF(5, 5),
+                QPointF(5, 5),
+                QPoint(0, 0),
+                QPoint(0, 120),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+
+        slider = window.threshold_slider
+        assert not slider.hasFocus()
+        QApplication.sendEvent(slider, wheel_up())
+        assert slider.value() == 0
+        assert window.app_state["threshold_grayscale"] == 0
+
+        # Sanity check: without the guard the same wheel event would have moved it.
+        slider.removeEventFilter(window._wheel_guard)
+        QApplication.sendEvent(slider, wheel_up())
+        assert slider.value() > 0
+
+    def test_aspect_lock_keeps_panel_proportions(self, window):
+        window.app_state.update_many({"panel_width": 48.0, "panel_height": 24.0}, silent=True)
+        window._sync_controls_from_state()
+        assert window.aspect_lock_check.isChecked()
+
+        window.width_spin.setValue(96.0)
+        assert pytest.approx(window.app_state["panel_height"], rel=1e-4) == 48.0
+        assert pytest.approx(window.height_spin.value(), rel=1e-4) == 48.0
+
+        window.aspect_lock_check.setChecked(False)
+        window.width_spin.setValue(60.0)
+        assert pytest.approx(window.app_state["panel_width"], rel=1e-4) == 60.0
+        assert pytest.approx(window.app_state["panel_height"], rel=1e-4) == 48.0
+
+    def test_dark_theme_is_the_default(self):
+        from ui.main_window import DEFAULT_APP_STATE
+
+        assert DEFAULT_APP_STATE["theme"] == "Dark"
+
+    def test_solver_mode_controls_explain_fallbacks(self, window):
+        window.grid_combo.setCurrentText("Polar")
+        window.solver_mode_combo.setCurrentText("Error-Diffused")
+        assert "Square or Hexagonal" in window.solver_mode_hint.text()
+        assert window.area_prop_check.isChecked() and not window.area_prop_check.isEnabled()
+
+        window.solver_mode_combo.setCurrentText("Standard")
+        assert not window.area_prop_check.isChecked() and not window.area_prop_check.isEnabled()
+        assert window.app_state["area_proportional"] is True  # stored preference untouched
+
+        window.solver_mode_combo.setCurrentText("Relaxed (Lloyd/Force)")
+        assert "evenly spaced" in window.solver_mode_hint.text()
+        assert window.area_prop_check.isEnabled()
+
+        window.grid_combo.setCurrentText("Voronoi")
+        assert not window.include_partial_check.isEnabled()
+        window.grid_combo.setCurrentText("Square")
+        assert window.include_partial_check.isEnabled()
+
+    def test_density_controls_default_to_auto(self, window):
+        for spin in (window.polar_rings_spin, window.polar_rays_spin, window.voronoi_seeds_spin):
+            assert spin.value() == 0
+            assert spin.text() == "Auto"
 
     def test_reset_to_defaults_restores_all_controls(self, window):
         window.app_state.current_image = None
